@@ -73,10 +73,21 @@ function createAuthApp(options = {}) {
     const transport = options.transport || axios;
     const now = options.now || Date.now;
     const random = options.random || (() => randomBytes(32).toString('base64url'));
+    const logger = options.logger || console;
     const verify = createTokenVerifier({ clientId: config.clientId, transport, now });
     const flows = new Map(), limits = new Map();
     const app = express();
     app.disable('x-powered-by');
+    // Log only fixed routes: callback queries, bodies and headers contain credentials.
+    const loggedRoutes = new Set(['/auth/google/start', '/auth/google/authorize', '/auth/google/callback',
+        '/auth/google/poll', '/auth/google/cancel', '/getProfile']);
+    app.use((req, res, next) => {
+        if (loggedRoutes.has(req.path) && ['GET', 'POST'].includes(req.method)) {
+            const route = req.path, method = req.method, started = now();
+            res.once('finish', () => logger.log(`[GoogleAuth] ${method} ${route} HTTP=${res.statusCode} elapsed=${Math.max(0, now() - started)}ms`));
+        }
+        next();
+    });
     app.use((req, res, next) => {
         res.set({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff',
             'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'" });
@@ -94,9 +105,19 @@ function createAuthApp(options = {}) {
         return cookie && equal(hash(cookie.slice('cold_state_google='.length)), flow.browserHash);
     };
     app.get('/', (req, res) => res.json({ service: 'Cold State Google authentication', ready: Boolean(configured()) }));
+    let lastConfigurationLog = -Infinity;
     app.post('/auth/google/start', (req, res) => {
         clean();
-        if (!configured()) return res.status(503).json({ message: 'Google sign-in is not configured. Please use email sign-in.' });
+        const issues = getConfigurationIssues(config);
+        if (issues.length) {
+            // Repeat startup guidance on a failed attempt; bound duplicate diagnostics.
+            if (now() - lastConfigurationLog >= 60000) {
+                lastConfigurationLog = now();
+                logger.error('[GoogleAuth] Sign-in blocked by backend configuration. Fix these environment variables and redeploy:');
+                for (const issue of issues) logger.error('[GoogleAuth] ' + issue);
+            }
+            return res.status(503).json({ message: 'Google sign-in is not configured. Please use email sign-in.' });
+        }
         if (!opaque(req.body?.challenge)) return res.status(400).json({ message: 'Invalid sign-in request.' });
         const ip = req.ip || 'unknown';
         const limit = limits.get(ip) || { count: 0, until: now() + 60000 };

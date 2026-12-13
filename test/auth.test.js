@@ -11,7 +11,8 @@ function fixture(options = {}) {
     let time = 1700000000000, nonce, exchanges = 0;
     const config = { clientId: 'test-client', clientSecret: 'test-secret', redirectUri: 'https://auth.example/auth/google/callback', connectionId: 'google-cold-state', ...options.config };
     const verifier = 'x'.repeat(43);
-    const app = createAuthApp({ config, now: () => time, transport: {
+    const logs = [];
+    const app = createAuthApp({ config, now: () => time, logger: { log: text => logs.push(text), error: text => logs.push(text) }, transport: {
         async post(url, form) {
             exchanges++;
             assert.equal(url, 'https://oauth2.googleapis.com/token');
@@ -46,8 +47,42 @@ function fixture(options = {}) {
     }
     const poll = state => call('POST', '/auth/google/poll', { body: { state, verifier } });
     const complete = flow => call('GET', '/auth/google/callback', { query: { state: flow.state, code: 'provider-code' }, cookie: flow.cookie });
-    return { call, start, poll, complete, advance: ms => { time += ms; }, exchanges: () => exchanges, verifier };
+    return { app, logs, call, start, poll, complete, advance: ms => { time += ms; }, exchanges: () => exchanges, verifier };
 }
+
+test('failed starts log configuration guidance without credentials and throttle repeated diagnostics', async () => {
+    const f = fixture({ config: { clientSecret: 'PRIVATE-SECRET\n' } });
+    const start = () => f.call('POST', '/auth/google/start', { body: { challenge: hash(f.verifier) } });
+    assert.equal((await start()).code, 503);
+    assert.ok(f.logs.some(line => line.includes('CLIENT_SECRET:')));
+    assert.ok(!f.logs.join('\n').includes('PRIVATE-SECRET'));
+    const count = f.logs.length;
+    await start();
+    assert.equal(f.logs.length, count);
+    f.advance(60000);
+    await start();
+    assert.equal(f.logs.length, count * 2);
+});
+test('request logs include fixed routes and status while omitting OAuth data', async () => {
+    const { EventEmitter } = require('node:events');
+    const f = fixture();
+    const middleware = f.app._router.stack.filter(layer => !layer.route && layer.name !== 'query' && layer.name !== 'expressInit')[0];
+    for (const [method, path, status] of [['POST', '/auth/google/start', 503], ['GET', '/auth/google/callback', 400], ['POST', '/auth/google/poll', 200]]) {
+        const res = new EventEmitter();
+        res.statusCode = status;
+        let nextCalled = false;
+        middleware.handle({ method, path, originalUrl: path + '?code=PRIVATE-CODE&state=PRIVATE-STATE',
+            headers: { cookie: 'PRIVATE-COOKIE' }, body: { verifier: 'PRIVATE-VERIFIER' } }, res, () => { nextCalled = true; });
+        assert.ok(nextCalled);
+        res.emit('finish');
+        assert.ok(f.logs.at(-1).includes(`${method} ${path} HTTP=${status}`));
+    }
+    const res = new EventEmitter();
+    middleware.handle({ method: 'GET', path: '/PRIVATE-PATH' }, res, () => {});
+    res.emit('finish');
+    assert.equal(f.logs.length, 3);
+    assert.ok(!f.logs.join('\n').includes('PRIVATE-'));
+});
 
 test('start fails closed without configured PlayFab connection', async () => {
     const f = fixture({ config: { connectionId: '' } });
