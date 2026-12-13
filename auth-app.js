@@ -8,6 +8,33 @@ const safe = value => String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;',
 const message = 'Google could not complete sign-in. Return to Cold State and try again.';
 const opaque = value => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
 
+function environmentConfig() {
+    return {
+        clientId: process.env.CLIENT_ID, clientSecret: process.env.CLIENT_SECRET,
+        redirectUri: process.env.REDIRECT_URI, connectionId: process.env.PLAYFAB_GOOGLE_CONNECTION_ID
+    };
+}
+
+// Return fixed diagnostic text only. Never include credential values in logs or responses.
+function getConfigurationIssues(config = environmentConfig()) {
+    const issues = [];
+    const cleanValue = value => typeof value === 'string' && value.length > 0 && value === value.trim();
+    if (!cleanValue(config.clientId)) issues.push('CLIENT_ID: missing, empty, or surrounding whitespace');
+    if (!cleanValue(config.clientSecret)) issues.push('CLIENT_SECRET: missing, empty, or surrounding whitespace');
+    if (!cleanValue(config.connectionId) || !/^[A-Za-z0-9_-]{1,100}$/.test(config.connectionId))
+        issues.push('PLAYFAB_GOOGLE_CONNECTION_ID: missing or invalid; use letters, numbers, underscores, or hyphens');
+    let validRedirect = false;
+    try {
+        const redirect = new URL(config.redirectUri);
+        validRedirect = cleanValue(config.redirectUri) && redirect.protocol === 'https:' &&
+            redirect.pathname === '/auth/google/callback' && !redirect.search && !redirect.hash &&
+            !redirect.username && !redirect.password;
+    } catch { /* Report the variable name without echoing its value. */ }
+    if (!validRedirect)
+        issues.push('REDIRECT_URI: use a plain HTTPS URL ending in /auth/google/callback, without Markdown, whitespace, credentials, query, or fragment');
+    return issues;
+}
+
 function page(res, success, text) {
     return res.type('html').send(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cold State sign-in</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#101313;color:#f4f2eb;font:18px system-ui}main{max-width:420px;margin:24px;padding:32px;background:#191c1c}h1{font-size:28px}p{color:#b0b4b1;line-height:1.5}a{display:inline-block;color:#ffcf14;padding:12px 0}</style><main><h1>${success ? 'Google verified' : 'Sign-in not completed'}</h1><p>${safe(text)}</p><a href="mygame://auth">Return to Cold State</a></main></html>`);
 }
@@ -42,10 +69,7 @@ function createTokenVerifier({ clientId, transport, now }) {
 }
 
 function createAuthApp(options = {}) {
-    const config = options.config || {
-        clientId: process.env.CLIENT_ID, clientSecret: process.env.CLIENT_SECRET,
-        redirectUri: process.env.REDIRECT_URI, connectionId: process.env.PLAYFAB_GOOGLE_CONNECTION_ID
-    };
+    const config = options.config || environmentConfig();
     const transport = options.transport || axios;
     const now = options.now || Date.now;
     const random = options.random || (() => randomBytes(32).toString('base64url'));
@@ -59,13 +83,7 @@ function createAuthApp(options = {}) {
         next();
     });
     app.use(express.json({ limit: '4kb', strict: true }));
-    const configured = () => {
-        try {
-            const redirect = new URL(config.redirectUri);
-            return config.clientId && config.clientSecret && /^[A-Za-z0-9_-]{1,100}$/.test(config.connectionId || '') &&
-                redirect.protocol === 'https:' && redirect.pathname === '/auth/google/callback' && !redirect.search && !redirect.hash;
-        } catch { return false; }
-    };
+    const configured = () => getConfigurationIssues(config).length === 0;
     const clean = () => {
         for (const [key, flow] of flows) if (flow.expires <= now()) flows.delete(key);
         for (const [key, limit] of limits) if (limit.until <= now()) limits.delete(key);
@@ -150,4 +168,4 @@ function createAuthApp(options = {}) {
     app.use((error, req, res, next) => res.status(400).json({ message: 'Invalid sign-in request.' }));
     return app;
 }
-module.exports = { createAuthApp, createTokenVerifier, hash };
+module.exports = { createAuthApp, createTokenVerifier, getConfigurationIssues, hash };

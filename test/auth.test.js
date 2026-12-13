@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { generateKeyPairSync } = require('node:crypto');
 const jwt = require('jsonwebtoken');
-const { createAuthApp, hash } = require('../auth-app');
+const { createAuthApp, getConfigurationIssues, hash } = require('../auth-app');
 const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const wrongKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey;
 const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'test-key', alg: 'RS256', use: 'sig' };
@@ -52,6 +52,32 @@ function fixture(options = {}) {
 test('start fails closed without configured PlayFab connection', async () => {
     const f = fixture({ config: { connectionId: '' } });
     assert.equal((await f.call('POST', '/auth/google/start', { body: { challenge: hash(f.verifier) } })).code, 503);
+});
+test('configuration failures identify only the invalid variable and keep sign-in unavailable', async () => {
+    const good = { clientId: 'private-client-value', clientSecret: 'private-secret-value',
+        redirectUri: 'https://auth.example/auth/google/callback', connectionId: 'google-cold-state' };
+    for (const [field, name, values] of [
+        ['clientId', 'CLIENT_ID', [undefined, '', ' ', ' private-client-value']],
+        ['clientSecret', 'CLIENT_SECRET', [undefined, '', ' ', 'private-secret-value\n']],
+        ['connectionId', 'PLAYFAB_GOOGLE_CONNECTION_ID', [undefined, '', 'google cold state', 'google-cold-state\n']],
+        ['redirectUri', 'REDIRECT_URI', [undefined, '', '[https://auth.example/auth/google/callback](https://auth.example/auth/google/callback)',
+            'http://auth.example/auth/google/callback', 'https://auth.example/wrong-path',
+            'https://auth.example/auth/google/callback?extra=1', 'https://auth.example/auth/google/callback#fragment',
+            'https://private-user:private-password@auth.example/auth/google/callback', ' https://auth.example/auth/google/callback']]
+    ]) for (const value of values) {
+        const config = { ...good, [field]: value };
+        const issues = getConfigurationIssues(config);
+        assert.equal(issues.length, 1);
+        assert.ok(issues[0].startsWith(name + ':'));
+        for (const secret of ['private-client-value', 'private-secret-value', 'private-user', 'private-password'])
+            assert.ok(!issues.join('\n').includes(secret));
+        const f = fixture({ config });
+        const health = await f.call('GET', '/');
+        assert.deepEqual(health.data, { service: 'Cold State Google authentication', ready: false });
+        assert.equal((await f.call('POST', '/auth/google/start', { body: { challenge: hash(f.verifier) } })).code, 503);
+    }
+    assert.deepEqual(getConfigurationIssues(good), []);
+    assert.equal((await fixture({ config: good }).call('GET', '/')).data.ready, true);
 });
 test('start validates the private polling challenge', async () => {
     assert.equal((await fixture().call('POST', '/auth/google/start', { body: { challenge: 'weak' } })).code, 400);
